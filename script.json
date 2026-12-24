@@ -1,0 +1,7 @@
+{
+  "name": "eSIM Manager",
+  "icon": "simcard.fill",
+  "color": "rgba(59, 102, 148, 1)",
+  "version": "2.0.0",
+  "description": "Personal eSIM and SIM validity tracker with native iOS Home Screen widgets and local expiration reminders."
+}
