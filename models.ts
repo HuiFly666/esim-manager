@@ -118,6 +118,9 @@ const RAW_COUNTRIES: ReadonlyArray<{ code: string; name: string; prefix: string 
   { code: "MY", name: "Malaysia", prefix: "+60" },
   { code: "VN", name: "Vietnam", prefix: "+84" },
   { code: "ID", name: "Indonesia", prefix: "+62" },
+  { code: "KH", name: "Cambodia", prefix: "+855" },
+  { code: "LA", name: "Laos", prefix: "+856" },
+  { code: "LK", name: "Sri Lanka", prefix: "+94" },
   { code: "IN", name: "India", prefix: "+91" },
   { code: "AU", name: "Australia", prefix: "+61" },
   { code: "NZ", name: "New Zealand", prefix: "+64" },
@@ -142,8 +145,10 @@ const RAW_COUNTRIES: ReadonlyArray<{ code: string; name: string; prefix: string 
   { code: "GR", name: "Greece", prefix: "+30" },
   { code: "TR", name: "Turkey", prefix: "+90" },
   { code: "AE", name: "United Arab Emirates", prefix: "+971" },
+  { code: "QA", name: "Qatar", prefix: "+974" },
   { code: "SA", name: "Saudi Arabia", prefix: "+966" },
   { code: "IL", name: "Israel", prefix: "+972" },
+  { code: "EG", name: "Egypt", prefix: "+20" },
   { code: "ZA", name: "South Africa", prefix: "+27" },
   { code: "MX", name: "Mexico", prefix: "+52" },
   { code: "BR", name: "Brazil", prefix: "+55" },
@@ -234,8 +239,11 @@ export function generatePlanId(seedIndex?: number): string {
   return `sim_${timePart}_${randPart}${suffix}`
 }
 
-export function createEmptyPlan(sortOrder = 0): SimPlan {
+export function createEmptyPlan(sortOrder = 0, referenceDate: Date = new Date()): SimPlan {
   const hk = findCountryByCode("HK")
+  const y = String(referenceDate.getFullYear()).padStart(4, "0")
+  const m = String(referenceDate.getMonth() + 1).padStart(2, "0")
+  const d = String(referenceDate.getDate()).padStart(2, "0")
   return {
     id: generatePlanId(sortOrder),
     name: "",
@@ -243,7 +251,7 @@ export function createEmptyPlan(sortOrder = 0): SimPlan {
     flag: hk ? hk.flag : flagFromCountryCode("HK"),
     prefix: "+852",
     phone: "",
-    startDay: "",
+    startDay: `${y}-${m}-${d}`,
     periodDays: 30,
     autoRenew: true,
     notes: "",

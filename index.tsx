@@ -16,6 +16,7 @@ import {
   Widget,
   type WidgetFamily,
   useEffect,
+  useRef,
   useState,
 } from "scripting"
 import { ImportExportSheet } from "./components/ImportExportSheet"
@@ -38,17 +39,28 @@ import { statusColorForTier } from "./theme"
 import {
   applyManualRenewal,
   calculatePlanStatus,
+  cleanPhoneDigits,
   computePortfolioStats,
+  computeWidgetLayoutMetrics,
   formatFullInternationalNumber,
   formatLocalDateKey,
   formatMaskedPhoneNumber,
+  normalizeWidgetFamily,
   sortPlansByOrder,
+  sortPlansByUrgency,
 } from "./utils"
 
 type ListFilter = "all" | "attention" | "active" | "not_set"
 
+interface EditorSessionState {
+  plan: SimPlan
+  isNew: boolean
+  sessionKey: string
+}
+
 function ESimManagerApp() {
   const dismiss = Navigation.useDismiss()
+  const sheetSeqRef = useRef<number>(0)
 
   const [plans, setPlans] = useState<SimPlan[]>(() =>
     loadPlans({ persistMigration: true })
@@ -58,13 +70,36 @@ function ESimManagerApp() {
   const [filter, setFilter] = useState<ListFilter>("all")
   const [isReordering, setIsReordering] = useState<boolean>(false)
 
-  // Modal sheets & dialogs
-  const [editorState, setEditorState] = useState<{
-    plan: SimPlan
-    isNew: boolean
-  } | null>(null)
-  const [showReminderSheet, setShowReminderSheet] = useState<boolean>(false)
-  const [showBackupSheet, setShowBackupSheet] = useState<boolean>(false)
+  // Modal sheets & dialogs — each presentation receives a monotonic sessionKey
+  // so Scripting's sheet container always mounts a clean form instance.
+  const [editorState, setEditorState] = useState<EditorSessionState | null>(() => {
+    const queryParams = Script.queryParameters as Record<string, unknown> | undefined
+    if (!queryParams) return null
+    const initialPlans = loadPlans({ persistMigration: false })
+    const queryPlanId =
+      typeof queryParams.planId === "string" ? queryParams.planId.trim() : ""
+    if (queryPlanId) {
+      const matched = initialPlans.find((p) => p.id === queryPlanId)
+      if (matched) {
+        return {
+          plan: { ...matched },
+          isNew: false,
+          sessionKey: `edit_${matched.id}_init`,
+        }
+      }
+    }
+    if (queryParams.action === "add") {
+      const fresh = createEmptyPlan(initialPlans.length, new Date())
+      return {
+        plan: fresh,
+        isNew: true,
+        sessionKey: `add_${fresh.id}_init`,
+      }
+    }
+    return null
+  })
+  const [reminderSessionKey, setReminderSessionKey] = useState<string | null>(null)
+  const [backupSessionKey, setBackupSessionKey] = useState<string | null>(null)
   const [planToDelete, setPlanToDelete] = useState<SimPlan | null>(null)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState<boolean>(false)
 
@@ -74,9 +109,15 @@ function ESimManagerApp() {
   )
 
   useEffect(() => {
+    let cancelled = false
     void syncExpirationNotifications(plans, settings, new Date()).then((res) => {
-      setScheduledReminderCount(res.scheduledCount)
+      if (!cancelled) {
+        setScheduledReminderCount(res.scheduledCount)
+      }
     })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   function commitPlans(nextRaw: readonly SimPlan[], feedback?: string) {
@@ -110,20 +151,37 @@ function ESimManagerApp() {
     })
   }
 
+  function nextSheetSessionToken(prefix: string): string {
+    sheetSeqRef.current += 1
+    return `${prefix}_${sheetSeqRef.current}_${Date.now().toString(36)}`
+  }
+
   function openAddPlan() {
     setIsReordering(false)
+    const freshPlan = createEmptyPlan(plans.length, new Date())
     setEditorState({
-      plan: createEmptyPlan(plans.length),
+      plan: freshPlan,
       isNew: true,
+      sessionKey: nextSheetSessionToken(`add_${freshPlan.id}`),
     })
   }
 
   function openEditPlan(plan: SimPlan) {
     setIsReordering(false)
+    const latest = plans.find((p) => p.id === plan.id) ?? plan
     setEditorState({
-      plan: { ...plan },
+      plan: { ...latest },
       isNew: false,
+      sessionKey: nextSheetSessionToken(`edit_${latest.id}`),
     })
+  }
+
+  function openReminderSheet() {
+    setReminderSessionKey(nextSheetSessionToken("reminder"))
+  }
+
+  function openBackupSheet() {
+    setBackupSessionKey(nextSheetSessionToken("backup"))
   }
 
   function handleSaveFromEditor(saved: SimPlan) {
@@ -133,6 +191,21 @@ function ESimManagerApp() {
       : [...plans, { ...saved, sortOrder: plans.length }]
     setEditorState(null)
     commitPlans(next, exists ? `Updated ${saved.name}.` : `Added ${saved.name}.`)
+  }
+
+  function handleSaveAndAddAnother(saved: SimPlan) {
+    const exists = plans.some((p) => p.id === saved.id)
+    const next = exists
+      ? plans.map((p) => (p.id === saved.id ? saved : p))
+      : [...plans, { ...saved, sortOrder: plans.length }]
+    commitPlans(next, exists ? `Updated ${saved.name}.` : `Added ${saved.name}.`)
+
+    const freshPlan = createEmptyPlan(next.length, new Date())
+    setEditorState({
+      plan: freshPlan,
+      isNew: true,
+      sessionKey: nextSheetSessionToken(`add_${freshPlan.id}`),
+    })
   }
 
   function handleDeleteConfirmed(target: SimPlan) {
@@ -167,6 +240,33 @@ function ESimManagerApp() {
     next.splice(targetIdx, 0, moved)
     HapticFeedback.selection()
     commitPlans(next)
+  }
+
+  function handleMovePlanToEdge(plan: SimPlan, edge: "top" | "bottom") {
+    const idx = plans.findIndex((p) => p.id === plan.id)
+    if (idx < 0) return
+    const targetIdx = edge === "top" ? 0 : plans.length - 1
+    if (idx === targetIdx) return
+    const next = [...plans]
+    const [moved] = next.splice(idx, 1)
+    next.splice(targetIdx, 0, moved)
+    HapticFeedback.selection()
+    commitPlans(
+      next,
+      `Moved ${plan.name} to ${edge === "top" ? "top" : "bottom"} of widget order.`
+    )
+  }
+
+  function handleSortPlansByUrgency() {
+    if (plans.length <= 1) return
+    const sorted = sortPlansByUrgency(plans, new Date()).map(
+      ({ plan }, normalizedIdx) => ({
+        ...plan,
+        sortOrder: normalizedIdx,
+      })
+    )
+    HapticFeedback.notificationSuccess()
+    commitPlans(sorted, "Sorted SIM cards by expiration urgency.")
   }
 
   function handleCopyFullNumber(plan: SimPlan) {
@@ -224,14 +324,18 @@ function ESimManagerApp() {
   }
 
   async function handlePreviewWidget(family: WidgetFamily) {
-    const perPage = family === "systemSmall" ? 2 : family === "systemLarge" ? 8 : 4
+    const kind = normalizeWidgetFamily(family)
+    const perPage =
+      kind === "accessory"
+        ? 2
+        : computeWidgetLayoutMetrics(kind).perPage
     const totalPages = Math.max(1, Math.ceil(plans.length / perPage))
 
     try {
       if (totalPages > 1) {
         const options: Record<string, string> = {}
         for (let p = 1; p <= totalPages; p += 1) {
-          options[`Page ${p}`] = JSON.stringify({ page: p })
+          options[`Page ${p}`] = JSON.stringify({ page: p, preview: true })
         }
         await Widget.preview({
           family,
@@ -289,6 +393,8 @@ function ESimManagerApp() {
     if (!keyword) return true
     const countryName = findCountryByCode(plan.countryCode)?.name.toLowerCase() ?? ""
     const masked = formatMaskedPhoneNumber(plan, "verbose").toLowerCase()
+    const fullIntl = formatFullInternationalNumber(plan).toLowerCase()
+    const keywordDigits = cleanPhoneDigits(keyword)
     const last4 = plan.phone.slice(-4).toLowerCase()
 
     return (
@@ -297,6 +403,8 @@ function ESimManagerApp() {
       countryName.includes(keyword) ||
       plan.prefix.toLowerCase().includes(keyword) ||
       masked.includes(keyword) ||
+      (fullIntl.length > 0 && fullIntl.includes(keyword)) ||
+      (keywordDigits.length >= 2 && plan.phone.includes(keywordDigits)) ||
       (last4.length > 0 && last4.includes(keyword)) ||
       plan.notes.toLowerCase().includes(keyword) ||
       status.shortLabel.toLowerCase().includes(keyword)
@@ -350,21 +458,28 @@ function ESimManagerApp() {
                 />
                 <Divider />
                 {canReorder ? (
-                  <Button
-                    title="Reorder SIM Cards"
-                    systemImage="arrow.up.arrow.down"
-                    action={() => setIsReordering(true)}
-                  />
+                  <>
+                    <Button
+                      title="Reorder SIM Cards"
+                      systemImage="arrow.up.arrow.down"
+                      action={() => setIsReordering(true)}
+                    />
+                    <Button
+                      title="Sort Order by Urgency"
+                      systemImage="sparkles"
+                      action={handleSortPlansByUrgency}
+                    />
+                  </>
                 ) : null}
                 <Button
                   title="Reminders & Display…"
                   systemImage="bell.badge"
-                  action={() => setShowReminderSheet(true)}
+                  action={openReminderSheet}
                 />
                 <Button
                   title="Backup & Restore (JSON)…"
                   systemImage="arrow.up.arrow.down.square"
-                  action={() => setShowBackupSheet(true)}
+                  action={openBackupSheet}
                 />
               </Menu>
 
@@ -381,51 +496,72 @@ function ESimManagerApp() {
               if (!presented) setEditorState(null)
             },
             content: editorState ? (
-              <SimEditorSheet
-                initialPlan={editorState.plan}
-                isNew={editorState.isNew}
-                onSave={handleSaveFromEditor}
-                onCancel={() => setEditorState(null)}
-                onDelete={(target) => handleDeleteConfirmed(target)}
-              />
+              <NavigationStack>
+                <SimEditorSheet
+                  key={editorState.sessionKey}
+                  sessionKey={editorState.sessionKey}
+                  initialPlan={editorState.plan}
+                  isNew={editorState.isNew}
+                  onSave={handleSaveFromEditor}
+                  onSaveAndAddAnother={handleSaveAndAddAnother}
+                  onCancel={() => setEditorState(null)}
+                  onDelete={(target) => handleDeleteConfirmed(target)}
+                />
+              </NavigationStack>
             ) : (
               <VStack />
             ),
           },
           {
-            isPresented: showReminderSheet,
-            onChanged: setShowReminderSheet,
-            content: (
-              <ReminderSettingsSheet
-                settings={settings}
-                lastScheduledCount={scheduledReminderCount}
-                onSave={(next) => {
-                  setShowReminderSheet(false)
-                  commitSettings(next, "Updated reminder & display preferences.")
-                }}
-                onClose={() => setShowReminderSheet(false)}
-              />
+            isPresented: reminderSessionKey !== null,
+            onChanged: (presented) => {
+              if (!presented) setReminderSessionKey(null)
+            },
+            content: reminderSessionKey ? (
+              <NavigationStack>
+                <ReminderSettingsSheet
+                  key={reminderSessionKey}
+                  sessionKey={reminderSessionKey}
+                  settings={settings}
+                  lastScheduledCount={scheduledReminderCount}
+                  onSave={(next) => {
+                    setReminderSessionKey(null)
+                    commitSettings(next, "Updated reminder & display preferences.")
+                  }}
+                  onClose={() => setReminderSessionKey(null)}
+                />
+              </NavigationStack>
+            ) : (
+              <VStack />
             ),
           },
           {
-            isPresented: showBackupSheet,
-            onChanged: setShowBackupSheet,
-            content: (
-              <ImportExportSheet
-                plans={plans}
-                settings={settings}
-                onApplyImport={(importedPlans, importedSettings) => {
-                  if (importedSettings) {
-                    saveSettings(importedSettings)
-                    setSettings(importedSettings)
-                  }
-                  commitPlans(
-                    importedPlans,
-                    `Library updated (${importedPlans.length} SIMs).`
-                  )
-                }}
-                onClose={() => setShowBackupSheet(false)}
-              />
+            isPresented: backupSessionKey !== null,
+            onChanged: (presented) => {
+              if (!presented) setBackupSessionKey(null)
+            },
+            content: backupSessionKey ? (
+              <NavigationStack>
+                <ImportExportSheet
+                  key={backupSessionKey}
+                  sessionKey={backupSessionKey}
+                  plans={plans}
+                  settings={settings}
+                  onApplyImport={(importedPlans, importedSettings) => {
+                    if (importedSettings) {
+                      saveSettings(importedSettings)
+                      setSettings(importedSettings)
+                    }
+                    commitPlans(
+                      importedPlans,
+                      `Library updated (${importedPlans.length} SIMs).`
+                    )
+                  }}
+                  onClose={() => setBackupSessionKey(null)}
+                />
+              </NavigationStack>
+            ) : (
+              <VStack />
             ),
           },
         ]}
@@ -582,6 +718,15 @@ function ESimManagerApp() {
                     : "Filtered SIM Cards"}
               </Text>
               <Spacer />
+              {isReordering && plans.length > 1 ? (
+                <Button
+                  title="Sort by Urgency"
+                  buttonStyle="plain"
+                  font="caption"
+                  foregroundStyle="accentColor"
+                  action={handleSortPlansByUrgency}
+                />
+              ) : null}
               {canReorder && !isReordering ? (
                 <Button
                   title="Reorder"
@@ -654,6 +799,8 @@ function ESimManagerApp() {
                 onDuplicate={handleDuplicatePlan}
                 onMoveUp={(p) => handleMovePlan(p, -1)}
                 onMoveDown={(p) => handleMovePlan(p, 1)}
+                onMoveToTop={(p) => handleMovePlanToEdge(p, "top")}
+                onMoveToBottom={(p) => handleMovePlanToEdge(p, "bottom")}
                 onRequestDelete={(p) => {
                   setPlanToDelete(p)
                   setShowDeleteConfirm(true)
@@ -668,7 +815,7 @@ function ESimManagerApp() {
           header={<Text>Home Screen Widgets</Text>}
           footer={
             <Text>
-              Medium shows 4 SIMs per page; Large shows up to 8; Small highlights your 2 most urgent SIMs. Set the widget Parameter to 2, 3, etc. for additional pages.
+              Medium shows 4 SIMs per page; Large shows 6–7 depending on device height; Small highlights 2 urgent SIMs. When you have more SIMs than fit on screen, tap the ▲ / ▼ controls right on the Home Screen widget to flip pages.
             </Text>
           }
         >
@@ -698,7 +845,7 @@ function ESimManagerApp() {
             </Text>
           }
         >
-          <Button action={() => setShowReminderSheet(true)}>
+          <Button action={openReminderSheet}>
             <HStack spacing={10} alignment="center" frame={{ maxWidth: "infinity" }}>
               <Image systemName="bell.badge" foregroundStyle="accentColor" />
               <Text foregroundStyle="label">Expiration Reminders</Text>
@@ -719,7 +866,7 @@ function ESimManagerApp() {
             </HStack>
           </Button>
 
-          <Button action={() => setShowBackupSheet(true)}>
+          <Button action={openBackupSheet}>
             <HStack spacing={10} alignment="center" frame={{ maxWidth: "infinity" }}>
               <Image
                 systemName="arrow.up.arrow.down.square"

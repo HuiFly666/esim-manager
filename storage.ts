@@ -19,6 +19,7 @@ import {
 export const PRIMARY_STORAGE_KEY = "esim.manager"
 export const LEGACY_V2_STORAGE_KEY = "esim.manager.plans.v2"
 export const SETTINGS_STORAGE_KEY = "esim.manager.settings.v1"
+export const WIDGET_PAGES_STORAGE_KEY = "esim.manager.widget.pages.v1"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -272,6 +273,26 @@ export function saveSettings(settings: AppSettings): boolean {
   return Storage.set(SETTINGS_STORAGE_KEY, normalizeSettings(settings))
 }
 
+export function loadWidgetPageMap(): Record<string, number> {
+  const raw = Storage.get<unknown>(WIDGET_PAGES_STORAGE_KEY)
+  if (!isRecord(raw)) return {}
+  const clean: Record<string, number> = {}
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === "number" && Number.isFinite(val) && val >= 1) {
+      clean[key] = Math.max(1, Math.trunc(val))
+    }
+  }
+  return clean
+}
+
+export function saveWidgetPageForSlot(slotKey: string, page: number): boolean {
+  const trimmedKey = slotKey.trim()
+  if (!trimmedKey || !Number.isFinite(page) || page < 1) return false
+  const current = loadWidgetPageMap()
+  current[trimmedKey] = Math.max(1, Math.trunc(page))
+  return Storage.set(WIDGET_PAGES_STORAGE_KEY, current)
+}
+
 export function serializeBackupJson(plans: readonly SimPlan[], settings: AppSettings): string {
   const envelope: BackupEnvelope = {
     app: "esim.manager",
@@ -339,8 +360,14 @@ export function parseAndValidateImportJson(jsonText: string): ValidatedImportPay
       throw new Error(`Record "${nameVal}" has an invalid calling prefix "${String(entry.prefix)}".`)
     }
 
-    const phoneVal = typeof entry.phone === "string" ? cleanPhoneDigits(entry.phone) : ""
-    if (phoneVal.length > 15) {
+    const rawPhoneStr =
+      typeof entry.phone === "string"
+        ? entry.phone
+        : typeof entry.phone === "number" && Number.isFinite(entry.phone)
+          ? String(Math.trunc(entry.phone))
+          : ""
+    const sanitizedPhone = sanitizeNationalDigits(rawPhoneStr, prefixVal)
+    if (sanitizedPhone.length > 15) {
       throw new Error(`Record "${nameVal}" exceeds the 15-digit international phone number limit.`)
     }
 
@@ -348,7 +375,9 @@ export function parseAndValidateImportJson(jsonText: string): ValidatedImportPay
     const periodVal =
       typeof entry.periodDays === "number" && Number.isFinite(entry.periodDays)
         ? Math.trunc(entry.periodDays)
-        : 0
+        : typeof entry.periodDays === "string" && /^\d+$/.test(entry.periodDays.trim())
+          ? parseInt(entry.periodDays.trim(), 10)
+          : 0
 
     if (startVal && parseCalendarDayToEpochDay(startVal) === null) {
       throw new Error(`Record "${nameVal}" has an invalid startDay "${startVal}" (expected YYYY-MM-DD).`)

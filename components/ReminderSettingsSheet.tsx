@@ -4,17 +4,18 @@ import {
   HStack,
   Image,
   List,
-  NavigationStack,
   Section,
   Spacer,
   Stepper,
   Text,
   Toggle,
+  useEffect,
   useState,
 } from "scripting"
 import { DEFAULT_REMINDER_INTERVALS, type AppSettings, createDefaultSettings } from "../models"
 
 export interface ReminderSettingsSheetProps {
+  sessionKey: string
   settings: AppSettings
   lastScheduledCount: number | null
   onSave: (next: AppSettings) => void
@@ -30,11 +31,13 @@ const PRESET_OFFSETS: ReadonlyArray<{ days: number; label: string; subtitle: str
 ]
 
 export function ReminderSettingsSheet({
+  sessionKey,
   settings,
   lastScheduledCount,
   onSave,
   onClose,
 }: ReminderSettingsSheetProps) {
+  const [activeSessionKey, setActiveSessionKey] = useState<string>(sessionKey)
   const [notificationsEnabled, setNotificationsEnabled] = useState(
     settings.notificationsEnabled
   )
@@ -48,6 +51,26 @@ export function ReminderSettingsSheet({
   const [showProgressBars, setShowProgressBars] = useState<boolean>(
     settings.showProgressBars
   )
+
+  function syncFromSettings(src: AppSettings) {
+    setNotificationsEnabled(src.notificationsEnabled)
+    setIntervals([...src.reminderIntervalsDays].sort((a, b) => b - a))
+    setTimeMs(
+      new Date(2026, 0, 1, src.reminderHour, src.reminderMinute, 0, 0).getTime()
+    )
+    setCustomOffset(14)
+    setShowProgressBars(src.showProgressBars)
+  }
+
+  if (activeSessionKey !== sessionKey) {
+    setActiveSessionKey(sessionKey)
+    syncFromSettings(settings)
+  }
+
+  useEffect(() => {
+    setActiveSessionKey(sessionKey)
+    syncFromSettings(settings)
+  }, [sessionKey])
 
   function toggleInterval(days: number, enabled: boolean) {
     const nextSet = new Set(intervals)
@@ -94,18 +117,25 @@ export function ReminderSettingsSheet({
   )
 
   return (
-    <NavigationStack>
-      <List
-        listStyle="insetGroup"
-        navigationTitle="Reminders & Display"
-        navigationBarTitleDisplayMode="inline"
-        toolbar={{
-          cancellationAction: <Button title="Cancel" action={onClose} />,
-          confirmationAction: (
-            <Button title="Save" fontWeight="semibold" action={handleSave} />
-          ),
-        }}
-      >
+    <List
+      listStyle="insetGroup"
+      navigationTitle="Reminders & Display"
+      navigationBarTitleDisplayMode="inline"
+      toolbar={{
+        cancellationAction: (
+          <Button
+            title="Cancel"
+            action={() => {
+              syncFromSettings(settings)
+              onClose()
+            }}
+          />
+        ),
+        confirmationAction: (
+          <Button title="Save" fontWeight="semibold" action={handleSave} />
+        ),
+      }}
+    >
         <Section
           header={<Text>Local Expiration Notifications</Text>}
           footer={
@@ -205,6 +235,7 @@ export function ReminderSettingsSheet({
           }
         >
           <Toggle
+            key={`progress-bars-${sessionKey}`}
             title="Show Validity Progress Bars"
             systemImage="chart.bar.xaxis"
             value={showProgressBars}
@@ -212,6 +243,5 @@ export function ReminderSettingsSheet({
           />
         </Section>
       </List>
-    </NavigationStack>
   )
 }

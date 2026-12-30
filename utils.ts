@@ -1,4 +1,12 @@
-import type { PlanComputedStatus, SemanticStatusTier, SimPlan } from "./models"
+import {
+  COUNTRIES,
+  findCountryByCode,
+  findCountryByPrefix,
+  type CountryOption,
+  type PlanComputedStatus,
+  type SemanticStatusTier,
+  type SimPlan,
+} from "./models"
 
 const MS_PER_DAY = 86_400_000
 const SHORT_MONTHS: readonly string[] = [
@@ -26,11 +34,90 @@ export function cleanPhoneDigits(rawPhone: string): string {
 }
 
 export function normalizeCallingPrefix(rawPrefix: string): string {
-  const trimmed = rawPrefix.trim().replace(/\s+/g, "")
+  const trimmed = rawPrefix.trim().replace(/＋/g, "+").replace(/\s+/g, "")
   if (!trimmed) return ""
   const digits = trimmed.replace(/\D/g, "")
   if (!digits) return ""
   return `+${digits}`
+}
+
+/**
+ * Parses phone input that may include a pasted international prefix (e.g. "+852 9123 8744").
+ * When a leading "+" (or fullwidth "＋") is present, splits out any matching calling prefix
+ * and matched country so national digits are never stored with a duplicate prefix.
+ */
+export function parsePhoneInputWithPrefix(
+  rawInput: string,
+  currentPrefix: string,
+  currentCountryCode?: string
+): {
+  nationalDigits: string
+  detectedPrefix: string | null
+  detectedCountry: CountryOption | null
+} {
+  const normalizedRaw = rawInput.trim().replace(/＋/g, "+")
+  const allDigits = cleanPhoneDigits(normalizedRaw)
+  if (!normalizedRaw.startsWith("+") || !allDigits) {
+    return {
+      nationalDigits: allDigits,
+      detectedPrefix: null,
+      detectedCountry: null,
+    }
+  }
+
+  const cleanCurrentPrefix = normalizeCallingPrefix(currentPrefix)
+  const currentPrefixDigits = cleanCurrentPrefix.replace(/\D/g, "")
+
+  // Prefer matching the currently selected prefix first if total length exceeds local minimum
+  if (
+    currentPrefixDigits.length > 0 &&
+    allDigits.startsWith(currentPrefixDigits) &&
+    allDigits.length > currentPrefixDigits.length + 3
+  ) {
+    const keepCurrentCountry = currentCountryCode
+      ? findCountryByCode(currentCountryCode) ?? null
+      : null
+    const matchedCountry =
+      keepCurrentCountry && keepCurrentCountry.prefix === cleanCurrentPrefix
+        ? keepCurrentCountry
+        : findCountryByPrefix(cleanCurrentPrefix) ?? null
+    return {
+      nationalDigits: allDigits.slice(currentPrefixDigits.length),
+      detectedPrefix: cleanCurrentPrefix,
+      detectedCountry: matchedCountry,
+    }
+  }
+
+  // Otherwise match against known country prefixes (longest prefix digits first)
+  const sortedByPrefixLen = [...COUNTRIES].sort(
+    (a, b) => b.prefix.length - a.prefix.length
+  )
+  for (const country of sortedByPrefixLen) {
+    const pDigits = country.prefix.replace(/\D/g, "")
+    if (
+      pDigits.length > 0 &&
+      allDigits.startsWith(pDigits) &&
+      allDigits.length > pDigits.length + 3
+    ) {
+      const preferred =
+        country.prefix === "+1" && currentCountryCode === "CA"
+          ? findCountryByCode("CA") ?? country
+          : country.prefix === "+1"
+            ? findCountryByCode("US") ?? country
+            : country
+      return {
+        nationalDigits: allDigits.slice(pDigits.length),
+        detectedPrefix: preferred.prefix,
+        detectedCountry: preferred,
+      }
+    }
+  }
+
+  return {
+    nationalDigits: allDigits,
+    detectedPrefix: null,
+    detectedCountry: null,
+  }
 }
 
 /**
@@ -444,6 +531,178 @@ export function sortPlansByUrgency(
   return decorated.map(({ plan, status }) => ({ plan, status }))
 }
 
+export type NormalizedWidgetKind = "small" | "medium" | "large" | "accessory"
+
+export function normalizeWidgetFamily(
+  family: string | undefined
+): NormalizedWidgetKind {
+  if (family === "systemSmall") return "small"
+  if (
+    family === "systemLarge" ||
+    family === "systemExtraLarge" ||
+    family === "systemExtraLargePortrait"
+  ) {
+    return "large"
+  }
+  if (
+    family === "accessoryRectangular" ||
+    family === "accessoryCircular" ||
+    family === "accessoryInline"
+  ) {
+    return "accessory"
+  }
+  return "medium"
+}
+
+export interface WidgetLayoutMetrics {
+  kind: "small" | "medium" | "large"
+  width: number
+  height: number
+  isCompactH: boolean
+  outerPadH: number
+  outerPadV: number
+  headerHeight: number
+  footerHeight: number
+  sectionGap: number
+  cardRadius: number
+  cardPadV: number
+  innerPadH: number
+  cardAvailHeight: number
+  perPage: number
+  rowHeight: number
+}
+
+/**
+ * Computes exact, strictly bounded widget dimensions and row capacities from `displaySize`
+ * so rows never overflow or clip on any iPhone screen size or Display Zoom mode.
+ */
+export function computeWidgetLayoutMetrics(
+  kind: "small" | "medium" | "large",
+  displaySize?: { width: number; height: number } | null
+): WidgetLayoutMetrics {
+  const hasValidSize =
+    Boolean(displaySize) &&
+    Number.isFinite(displaySize?.width) &&
+    Number.isFinite(displaySize?.height) &&
+    (displaySize?.width ?? 0) > 40 &&
+    (displaySize?.height ?? 0) > 40
+
+  if (kind === "small") {
+    const width = hasValidSize ? displaySize!.width : 158
+    const height = hasValidSize ? displaySize!.height : 158
+    const isCompactH = height < 156
+    const outerPad = isCompactH ? 9.5 : 10.5
+    const headerHeight = 18
+    const sectionGap = 4.5
+    const cardPadV = 1.5
+    const cardAvailHeight = Math.max(
+      76,
+      height - outerPad * 2 - headerHeight - sectionGap
+    )
+    const perPage = 2
+    const rowHeight = Math.max(
+      36,
+      Math.floor((cardAvailHeight - cardPadV * 2 - 0.5) / perPage)
+    )
+    return {
+      kind: "small",
+      width,
+      height,
+      isCompactH,
+      outerPadH: outerPad,
+      outerPadV: outerPad,
+      headerHeight,
+      footerHeight: 0,
+      sectionGap,
+      cardRadius: isCompactH ? 10 : 11,
+      cardPadV,
+      innerPadH: isCompactH ? 8 : 9,
+      cardAvailHeight,
+      perPage,
+      rowHeight,
+    }
+  }
+
+  if (kind === "large") {
+    const width = hasValidSize ? displaySize!.width : 338
+    const height = hasValidSize ? displaySize!.height : 354
+    const isCompactH = height < 348
+    const outerPadH = width < 312 ? 11 : 13
+    const outerPadV = isCompactH ? 9 : 10.5
+    const headerHeight = 20
+    const footerHeight = 12
+    const sectionGap = isCompactH ? 4.5 : 5.5
+    const cardPadV = 2
+    const cardAvailHeight = Math.max(
+      180,
+      height - outerPadV * 2 - headerHeight - footerHeight - sectionGap * 2
+    )
+    const perPage = Math.max(
+      4,
+      Math.min(7, Math.floor((cardAvailHeight - cardPadV * 2) / 42))
+    )
+    const dividersHeight = Math.max(0, perPage - 1) * 0.5
+    const rowHeight = Math.max(
+      38,
+      Math.floor((cardAvailHeight - cardPadV * 2 - dividersHeight) / perPage)
+    )
+    return {
+      kind: "large",
+      width,
+      height,
+      isCompactH,
+      outerPadH,
+      outerPadV,
+      headerHeight,
+      footerHeight,
+      sectionGap,
+      cardRadius: 11.5,
+      cardPadV,
+      innerPadH: width < 312 ? 9.5 : 11,
+      cardAvailHeight,
+      perPage,
+      rowHeight,
+    }
+  }
+
+  // Medium (4×2)
+  const width = hasValidSize ? displaySize!.width : 338
+  const height = hasValidSize ? displaySize!.height : 158
+  const isCompactH = height < 156
+  const outerPadH = width < 312 ? 10.5 : 12.5
+  const outerPadV = isCompactH ? 8 : 9.5
+  const headerHeight = isCompactH ? 18 : 20
+  const sectionGap = isCompactH ? 4 : 5
+  const cardPadV = 1.5
+  const cardAvailHeight = Math.max(
+    74,
+    height - outerPadV * 2 - headerHeight - sectionGap
+  )
+  const perPage = cardAvailHeight < 95 ? 3 : 4
+  const dividersHeight = Math.max(0, perPage - 1) * 0.5
+  const rowHeight = Math.max(
+    22,
+    Math.floor((cardAvailHeight - cardPadV * 2 - dividersHeight) / perPage)
+  )
+  return {
+    kind: "medium",
+    width,
+    height,
+    isCompactH,
+    outerPadH,
+    outerPadV,
+    headerHeight,
+    footerHeight: 0,
+    sectionGap,
+    cardRadius: isCompactH ? 10 : 11,
+    cardPadV,
+    innerPadH: width < 312 ? 9 : 10.5,
+    cardAvailHeight,
+    perPage,
+    rowHeight,
+  }
+}
+
 /**
  * Parses `Widget.parameter` supporting both simple 1-based page numbers ("1", "2", "page=2")
  * and JSON strings ('{"page":2}') used by `Widget.preview`.
@@ -476,6 +735,95 @@ export function parseWidgetPageParameter(rawParam: string, totalPages: number): 
   }
 
   return 1
+}
+
+export interface ResolvedWidgetPagination {
+  currentPage: number
+  prevPage: number
+  nextPage: number
+  slotKey: string
+  isPreview: boolean
+}
+
+/**
+ * Resolves the active widget page by combining `Widget.parameter` with interactive
+ * `AppIntent` page state stored per `(widgetKind, parameterSlot)`.
+ */
+export function resolveWidgetPagination(
+  rawParam: string,
+  kind: "small" | "medium" | "large",
+  totalPages: number,
+  storedPages?: Readonly<Record<string, number>>
+): ResolvedWidgetPagination {
+  const safeTotal = Math.max(1, totalPages)
+  const trimmed = (rawParam ?? "").trim()
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (parsed && typeof parsed === "object") {
+        const rec = parsed as Record<string, unknown>
+        if (rec.preview === true && "page" in rec) {
+          const previewPage = Math.max(
+            1,
+            Math.min(safeTotal, Math.floor(Number(rec.page) || 1))
+          )
+          return {
+            currentPage: previewPage,
+            prevPage: previewPage > 1 ? previewPage - 1 : safeTotal,
+            nextPage: previewPage < safeTotal ? previewPage + 1 : 1,
+            slotKey: `${kind}::preview`,
+            isPreview: true,
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON and fall back to slot key parsing
+    }
+  }
+
+  const slotSuffix = trimmed || "default"
+  const slotKey = `${kind}::${slotSuffix}`
+  const paramDefaultPage = parseWidgetPageParameter(trimmed, safeTotal)
+
+  const stored = storedPages?.[slotKey]
+  const rawActive =
+    typeof stored === "number" && Number.isFinite(stored) && stored >= 1
+      ? Math.floor(stored)
+      : paramDefaultPage
+  const currentPage = Math.max(1, Math.min(safeTotal, rawActive))
+
+  return {
+    currentPage,
+    prevPage: currentPage > 1 ? currentPage - 1 : safeTotal,
+    nextPage: currentPage < safeTotal ? currentPage + 1 : 1,
+    slotKey,
+    isPreview: false,
+  }
+}
+
+export function encodeWidgetPageIntentPayload(slotKey: string, page: number): string {
+  return JSON.stringify({ slotKey, page: Math.max(1, Math.trunc(page)) })
+}
+
+export function decodeWidgetPageIntentPayload(
+  raw: string
+): { slotKey: string; page: number } | null {
+  if (typeof raw !== "string" || !raw.trim()) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object") return null
+    const rec = parsed as Record<string, unknown>
+    if (typeof rec.slotKey !== "string" || !rec.slotKey.trim()) return null
+    const page = Number(rec.page)
+    if (!Number.isFinite(page) || page < 1) return null
+    return {
+      slotKey: rec.slotKey.trim(),
+      page: Math.max(1, Math.trunc(page)),
+    }
+  } catch {
+    return null
+  }
 }
 
 export interface PortfolioStats {
@@ -526,9 +874,11 @@ export function computePortfolioStats(
 
 /**
  * Computes the updated `startDay` and `periodDays` when recording a manual renewal.
- * - For non-recurring plans still active in the future, advances `startDay` to the current
- *   `expiryDateStr` so early manual top-ups extend validity by one full period without losing remaining days.
- * - For expired or unconfigured plans (or recurring plans), anchors `startDay` to `today`.
+ * - For non-recurring plans still active with days remaining, anchors `startDay` to `today`
+ *   and extends `periodDays` to `daysRemaining + cycleDays` so early top-ups preserve
+ *   remaining validity while keeping the SIM in active status (never flipping to gray "Starts …").
+ * - For future-scheduled non-recurring plans, extends `periodDays` by one additional cycle.
+ * - For expired, due-today, unconfigured, or recurring plans, anchors `startDay` to `today`.
  */
 export function applyManualRenewal(
   plan: SimPlan,
@@ -538,11 +888,25 @@ export function applyManualRenewal(
   const effectivePeriod = plan.periodDays >= 1 ? plan.periodDays : 30
   const status = calculatePlanStatus(plan, referenceDate)
 
-  if (!plan.autoRenew && (status.kind === "active" || status.kind === "today") && status.expiryDateStr) {
+  if (
+    !plan.autoRenew &&
+    status.kind === "active" &&
+    status.daysRemaining !== null &&
+    status.daysRemaining > 0
+  ) {
+    const extendedDays = Math.min(36_500, status.daysRemaining + effectivePeriod)
     return {
       ...plan,
-      startDay: status.expiryDateStr,
-      periodDays: effectivePeriod,
+      startDay: todayStr,
+      periodDays: extendedDays,
+    }
+  }
+
+  if (!plan.autoRenew && status.kind === "future" && plan.startDay.trim()) {
+    const extendedDays = Math.min(36_500, effectivePeriod + effectivePeriod)
+    return {
+      ...plan,
+      periodDays: extendedDays,
     }
   }
 

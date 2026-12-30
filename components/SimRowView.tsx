@@ -30,6 +30,8 @@ export interface SimRowViewProps {
   onDuplicate: (plan: SimPlan) => void
   onMoveUp: (plan: SimPlan) => void
   onMoveDown: (plan: SimPlan) => void
+  onMoveToTop?: (plan: SimPlan) => void
+  onMoveToBottom?: (plan: SimPlan) => void
   onRequestDelete: (plan: SimPlan) => void
 }
 
@@ -240,6 +242,13 @@ export function SimRowView(props: SimRowViewProps) {
         systemImage="plus.square.on.square"
         action={() => props.onDuplicate(plan)}
       />
+      {index > 1 && props.onMoveToTop ? (
+        <Button
+          title="Move to Top"
+          systemImage="arrow.up.to.line"
+          action={() => props.onMoveToTop?.(plan)}
+        />
+      ) : null}
       {index > 0 ? (
         <Button
           title="Move Up"
@@ -252,6 +261,13 @@ export function SimRowView(props: SimRowViewProps) {
           title="Move Down"
           systemImage="arrow.down"
           action={() => props.onMoveDown(plan)}
+        />
+      ) : null}
+      {index < totalCount - 2 && props.onMoveToBottom ? (
+        <Button
+          title="Move to Bottom"
+          systemImage="arrow.down.to.line"
+          action={() => props.onMoveToBottom?.(plan)}
         />
       ) : null}
       <Divider />

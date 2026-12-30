@@ -1,7 +1,9 @@
 import {
+  Button,
   Capsule,
   HStack,
   Image,
+  Link,
   Rectangle,
   RoundedRectangle,
   Spacer,
@@ -12,15 +14,25 @@ import {
   type WidgetDisplaySize,
   type WidgetFamily,
 } from "scripting"
+import { NavigateWidgetPageIntent } from "../app_intents"
 import type { PlanComputedStatus, SimPlan } from "../models"
-import { WIDGET_THEME, roundedShape, statusBadgeBgForTier, statusColorForTier } from "../theme"
+import {
+  WIDGET_THEME,
+  roundedShape,
+  statusBadgeBgForTier,
+  statusColorForTier,
+} from "../theme"
 import {
   type PortfolioStats,
+  type WidgetLayoutMetrics,
   calculatePlanStatus,
   computePortfolioStats,
+  computeWidgetLayoutMetrics,
+  encodeWidgetPageIntentPayload,
   formatMaskedPhoneNumber,
   formatRefreshTime,
-  parseWidgetPageParameter,
+  normalizeWidgetFamily,
+  resolveWidgetPagination,
   sortPlansByOrder,
   sortPlansByUrgency,
 } from "../utils"
@@ -29,6 +41,7 @@ export interface WidgetRowItem {
   plan: SimPlan
   status: PlanComputedStatus
   maskedPhone: string
+  deepLinkURL?: string
 }
 
 export interface WidgetRenderContext {
@@ -37,34 +50,11 @@ export interface WidgetRenderContext {
   displaySize: WidgetDisplaySize
   parameter: string
   widgetURL: string
+  buildPlanURL?: (planId: string) => string
+  widgetPages?: Readonly<Record<string, number>>
   isTransparentSurface: boolean
   showProgressBars: boolean
   now: Date
-}
-
-function normalizeFamily(family: WidgetFamily | string): "small" | "medium" | "large" | "accessory" {
-  if (family === "systemSmall") return "small"
-  if (family === "systemLarge" || family === "systemExtraLarge") return "large"
-  if (
-    family === "accessoryRectangular" ||
-    family === "accessoryCircular" ||
-    family === "accessoryInline"
-  ) {
-    return "accessory"
-  }
-  return "medium"
-}
-
-function resolveSize(
-  displaySize: WidgetDisplaySize,
-  normalized: "small" | "medium" | "large" | "accessory"
-): WidgetDisplaySize {
-  if (displaySize && displaySize.width > 40 && displaySize.height > 40) {
-    return displaySize
-  }
-  if (normalized === "small") return { width: 158, height: 158 }
-  if (normalized === "large") return { width: 338, height: 354 }
-  return { width: 338, height: 158 }
 }
 
 function StatusSummaryInline({
@@ -134,6 +124,67 @@ function StatusSummaryInline({
   }
 
   return null
+}
+
+/**
+ * Interactive ▲ / ▼ header pager for Medium and Large Home Screen widgets.
+ * Uses `AppIntent` buttons with explicit translucent capsule hit targets so WidgetKit
+ * handles taps reliably in place without launching the main app.
+ */
+function WidgetHeaderPager({
+  currentPage,
+  totalPages,
+  prevPayload,
+  nextPayload,
+  compact,
+}: {
+  currentPage: number
+  totalPages: number
+  prevPayload: string
+  nextPayload: string
+  compact: boolean
+}) {
+  const btnW = compact ? 20 : 22
+  const btnH = compact ? 16 : 18
+
+  return (
+    <HStack spacing={3} alignment="center">
+      <Button intent={NavigateWidgetPageIntent(prevPayload)} buttonStyle="plain">
+        <ZStack frame={{ width: btnW, height: btnH }}>
+          <Capsule fill={WIDGET_THEME.pillFill} frame={{ width: btnW, height: btnH }} />
+          <Image
+            systemName="chevron.up"
+            font={compact ? 8 : 8.5}
+            fontWeight="bold"
+            foregroundStyle={WIDGET_THEME.headerSymbol}
+          />
+        </ZStack>
+      </Button>
+
+      <Text
+        font={compact ? 9.5 : 10}
+        fontWeight="semibold"
+        monospacedDigit
+        foregroundStyle="secondaryLabel"
+        lineLimit={1}
+        layoutPriority={1}
+      >
+        {`${currentPage}/${totalPages}`}
+      </Text>
+
+      <Button intent={NavigateWidgetPageIntent(nextPayload)} buttonStyle="plain">
+        <ZStack frame={{ width: btnW, height: btnH }}>
+          <Capsule fill={WIDGET_THEME.pillFill} frame={{ width: btnW, height: btnH }} />
+          <Image
+            systemName="chevron.down"
+            font={compact ? 8 : 8.5}
+            fontWeight="bold"
+            foregroundStyle={WIDGET_THEME.headerSymbol}
+          />
+        </ZStack>
+      </Button>
+    </HStack>
+  )
 }
 
 function EmptyInsetState({
@@ -214,7 +265,10 @@ function ValidityMiniBar({
     <ZStack alignment="leading" frame={{ width, height, alignment: "leading" }}>
       <Capsule fill={WIDGET_THEME.progressTrack} frame={{ width, height }} />
       {fillWidth > 0 ? (
-        <Capsule fill={statusColorForTier(tier)} frame={{ width: Math.min(width, fillWidth), height }} />
+        <Capsule
+          fill={statusColorForTier(tier)}
+          frame={{ width: Math.min(width, fillWidth), height }}
+        />
       ) : null}
     </ZStack>
   )
@@ -222,63 +276,69 @@ function ValidityMiniBar({
 
 /**
  * Medium (4×2) Home Screen Widget — Primary Reference Target.
- * Displays 4 SIM cards simultaneously in a flat, aligned table inside a softly rounded inset card.
+ * Displays up to 4 SIM cards per page with strictly bounded row heights and interactive ▲ / ▼ paging.
  */
 function MediumWidgetLayout({
   rows,
   stats,
   currentPage,
   totalPages,
-  size,
+  prevPayload,
+  nextPayload,
+  metrics,
   widgetURL,
   isTransparentSurface,
-  now,
 }: {
   rows: readonly WidgetRowItem[]
   stats: PortfolioStats
   currentPage: number
   totalPages: number
-  size: WidgetDisplaySize
+  prevPayload: string
+  nextPayload: string
+  metrics: WidgetLayoutMetrics
   widgetURL: string
   isTransparentSurface: boolean
-  now: Date
 }) {
-  const isCompactH = size.height < 150
-  const hasFooterSpace = size.height >= 176
-  const outerPadH = size.width < 310 ? 11 : 13
-  const outerPadV = isCompactH ? 9 : 11
-  const cardRadius = isCompactH ? 10 : 11
-  const innerPadH = size.width < 310 ? 9 : 11
+  const {
+    isCompactH,
+    outerPadH,
+    outerPadV,
+    headerHeight,
+    sectionGap,
+    cardRadius,
+    cardPadV,
+    innerPadH,
+    rowHeight,
+    width,
+  } = metrics
 
-  const innerRowWidth = Math.max(228, size.width - outerPadH * 2 - innerPadH * 2)
+  const innerRowWidth = Math.max(220, width - outerPadH * 2 - innerPadH * 2)
   const flagColWidth = 18
-  const carrierColWidth = Math.round(Math.min(112, Math.max(70, innerRowWidth * 0.315)))
+  const carrierColWidth = Math.round(
+    Math.min(108, Math.max(66, innerRowWidth * 0.305))
+  )
   const statusColMinWidth = isCompactH ? 48 : 54
+  const showInlineSummary = !(totalPages > 1 && width < 325)
 
-  const fillEvenly = rows.length >= 4
-  const rowVerticalPad = isCompactH ? 3.5 : fillEvenly ? 4.5 : 6.5
   const surface = isTransparentSurface
     ? WIDGET_THEME.cardSurfaceTranslucent
     : WIDGET_THEME.cardSurface
 
   const tableChildren: VirtualNode[] = []
   rows.forEach((item, idx) => {
-    tableChildren.push(
+    const rowBody = (
       <HStack
-        key={item.plan.id}
         spacing={6}
         alignment="center"
-        padding={{
-          horizontal: innerPadH,
-          vertical: rowVerticalPad,
-        }}
+        padding={{ horizontal: innerPadH }}
         frame={{
           maxWidth: "infinity",
-          maxHeight: fillEvenly ? "infinity" : undefined,
+          height: rowHeight,
+          alignment: "leading",
         }}
       >
         <Text
-          font={isCompactH ? 12.5 : 13.5}
+          font={isCompactH ? 12 : 13}
           lineLimit={1}
           frame={{ width: flagColWidth, alignment: "leading" }}
         >
@@ -286,7 +346,7 @@ function MediumWidgetLayout({
         </Text>
 
         <Text
-          font={isCompactH ? 11.5 : 12.5}
+          font={isCompactH ? 11.5 : 12.2}
           fontWeight="semibold"
           foregroundStyle={WIDGET_THEME.textPrimary}
           lineLimit={1}
@@ -298,7 +358,7 @@ function MediumWidgetLayout({
         </Text>
 
         <Text
-          font={isCompactH ? 10.5 : 11.5}
+          font={isCompactH ? 10.5 : 11.2}
           fontWeight="regular"
           monospacedDigit
           foregroundStyle="secondaryLabel"
@@ -311,7 +371,7 @@ function MediumWidgetLayout({
         </Text>
 
         <Text
-          font={isCompactH ? 11 : 11.5}
+          font={isCompactH ? 10.8 : 11.4}
           fontWeight="medium"
           monospacedDigit
           foregroundStyle={statusColorForTier(item.status.tier)}
@@ -323,6 +383,18 @@ function MediumWidgetLayout({
           {item.status.shortLabel}
         </Text>
       </HStack>
+    )
+
+    tableChildren.push(
+      item.deepLinkURL ? (
+        <Link key={item.plan.id} url={item.deepLinkURL} buttonStyle="plain">
+          {rowBody}
+        </Link>
+      ) : (
+        <VStack key={item.plan.id} spacing={0} frame={{ maxWidth: "infinity" }}>
+          {rowBody}
+        </VStack>
+      )
     )
 
     if (idx < rows.length - 1) {
@@ -345,7 +417,7 @@ function MediumWidgetLayout({
   return (
     <VStack
       alignment="leading"
-      spacing={isCompactH ? 5 : 6}
+      spacing={sectionGap}
       padding={{
         top: outerPadV,
         bottom: outerPadV,
@@ -357,7 +429,11 @@ function MediumWidgetLayout({
       widgetURL={widgetURL}
     >
       {/* HEADER */}
-      <HStack spacing={5} alignment="center" frame={{ maxWidth: "infinity" }}>
+      <HStack
+        spacing={5}
+        alignment="center"
+        frame={{ maxWidth: "infinity", height: headerHeight }}
+      >
         <Image
           systemName="simcard.fill"
           font={isCompactH ? 11 : 12}
@@ -365,29 +441,30 @@ function MediumWidgetLayout({
           foregroundStyle={WIDGET_THEME.headerSymbol}
         />
         <Text
-          font={isCompactH ? 12.5 : 13}
+          font={isCompactH ? 12.2 : 12.8}
           fontWeight="semibold"
           foregroundStyle={WIDGET_THEME.textPrimary}
           lineLimit={1}
+          minScaleFactor={0.85}
           layoutPriority={1}
         >
           eSIM Manager
         </Text>
-        <StatusSummaryInline stats={stats} fontSize={isCompactH ? 10 : 10.5} />
-        <Spacer minLength={4} />
+        {showInlineSummary ? (
+          <StatusSummaryInline stats={stats} fontSize={isCompactH ? 10 : 10.5} />
+        ) : null}
+        <Spacer minLength={3} />
         {totalPages > 1 ? (
-          <Text
-            font={10}
-            fontWeight="regular"
-            monospacedDigit
-            foregroundStyle="tertiaryLabel"
-            lineLimit={1}
-          >
-            {`${currentPage}/${totalPages}`}
-          </Text>
+          <WidgetHeaderPager
+            currentPage={currentPage}
+            totalPages={totalPages}
+            prevPayload={prevPayload}
+            nextPayload={nextPayload}
+            compact={isCompactH}
+          />
         ) : null}
         <Text
-          font={isCompactH ? 10 : 10.5}
+          font={isCompactH ? 9.8 : 10.2}
           fontWeight="medium"
           monospacedDigit
           foregroundStyle="secondaryLabel"
@@ -400,7 +477,7 @@ function MediumWidgetLayout({
         </Text>
       </HStack>
 
-      {/* CONTENT: Softly rounded inset table card */}
+      {/* CONTENT: Strictly height-bounded inset rounded table card */}
       {rows.length === 0 ? (
         <EmptyInsetState
           compact={isCompactH}
@@ -408,60 +485,46 @@ function MediumWidgetLayout({
           isTransparentSurface={isTransparentSurface}
         />
       ) : (
-        <VStack
-          alignment="leading"
-          spacing={0}
-          frame={{
-            maxWidth: "infinity",
-            maxHeight: fillEvenly ? "infinity" : undefined,
-            alignment: "topLeading",
-          }}
-          padding={{ vertical: isCompactH ? 1.5 : 2.5 }}
-          background={{ style: surface, shape: roundedShape(cardRadius) }}
-          clipShape={roundedShape(cardRadius)}
-          overlay={
-            <RoundedRectangle
-              cornerRadius={cardRadius}
-              style="continuous"
-              fill="clear"
-              stroke={{
-                shapeStyle: WIDGET_THEME.cardBorder,
-                strokeStyle: { lineWidth: 0.6 },
-              }}
-            />
-          }
-        >
-          {tableChildren}
-        </VStack>
+        <>
+          <VStack
+            alignment="leading"
+            spacing={0}
+            frame={{ maxWidth: "infinity", alignment: "topLeading" }}
+            padding={{ vertical: cardPadV }}
+            background={{ style: surface, shape: roundedShape(cardRadius) }}
+            clipShape={roundedShape(cardRadius)}
+            overlay={
+              <RoundedRectangle
+                cornerRadius={cardRadius}
+                style="continuous"
+                fill="clear"
+                stroke={{
+                  shapeStyle: WIDGET_THEME.cardBorder,
+                  strokeStyle: { lineWidth: 0.6 },
+                }}
+              />
+            }
+          >
+            {tableChildren}
+          </VStack>
+          <Spacer minLength={0} />
+        </>
       )}
-      {rows.length > 0 && !fillEvenly ? <Spacer minLength={0} /> : null}
-
-      {/* OPTIONAL FOOTER: Only included when vertical height comfortably permits */}
-      {hasFooterSpace ? (
-        <HStack spacing={4} alignment="center" frame={{ maxWidth: "infinity" }}>
-          <Text font={9.5} foregroundStyle="tertiaryLabel" monospacedDigit lineLimit={1}>
-            {`Updated ${formatRefreshTime(now)}`}
-          </Text>
-          <Spacer minLength={4} />
-          <Text font={9.5} foregroundStyle="tertiaryLabel" lineLimit={1}>
-            Refreshes daily
-          </Text>
-        </HStack>
-      ) : null}
     </VStack>
   )
 }
 
 /**
  * Small (2×2) Home Screen Widget.
- * Shows the 2 most urgent SIM cards, prioritizing remaining days in a compact card layout.
+ * Shows 2 urgent SIM cards per page with an interactive cycle pill when `totalPages > 1`.
  */
 function SmallWidgetLayout({
   rows,
   totalCount,
   currentPage,
   totalPages,
-  size,
+  nextPayload,
+  metrics,
   widgetURL,
   isTransparentSurface,
 }: {
@@ -469,13 +532,22 @@ function SmallWidgetLayout({
   totalCount: number
   currentPage: number
   totalPages: number
-  size: WidgetDisplaySize
+  nextPayload: string
+  metrics: WidgetLayoutMetrics
   widgetURL: string
   isTransparentSurface: boolean
 }) {
-  const isCompact = size.height < 150
-  const outerPad = isCompact ? 10 : 11
-  const cardRadius = isCompact ? 10 : 11
+  const {
+    isCompactH: isCompact,
+    outerPadH: outerPad,
+    headerHeight,
+    sectionGap,
+    cardRadius,
+    cardPadV,
+    innerPadH,
+    rowHeight,
+  } = metrics
+
   const surface = isTransparentSurface
     ? WIDGET_THEME.cardSurfaceTranslucent
     : WIDGET_THEME.cardSurface
@@ -490,22 +562,19 @@ function SmallWidgetLayout({
         key={item.plan.id}
         alignment="leading"
         spacing={isCompact ? 2 : 3}
-        padding={{
-          horizontal: isCompact ? 8 : 9,
-          vertical: isCompact ? 5 : 6,
-        }}
+        padding={{ horizontal: innerPadH }}
         frame={{
           maxWidth: "infinity",
-          maxHeight: rows.length === 2 ? "infinity" : undefined,
+          height: rowHeight,
           alignment: "leading",
         }}
       >
         <HStack spacing={4} alignment="center" frame={{ maxWidth: "infinity" }}>
-          <Text font={isCompact ? 12 : 12.5} lineLimit={1}>
+          <Text font={isCompact ? 11.8 : 12.5} lineLimit={1}>
             {item.plan.flag}
           </Text>
           <Text
-            font={isCompact ? 11 : 11.5}
+            font={isCompact ? 10.8 : 11.5}
             fontWeight="semibold"
             foregroundStyle={WIDGET_THEME.textPrimary}
             lineLimit={1}
@@ -516,7 +585,7 @@ function SmallWidgetLayout({
             {item.plan.name}
           </Text>
           <Text
-            font={isCompact ? 10 : 10.5}
+            font={isCompact ? 9.8 : 10.2}
             fontWeight="semibold"
             monospacedDigit
             foregroundStyle={statusColorForTier(item.status.tier)}
@@ -534,7 +603,7 @@ function SmallWidgetLayout({
 
         <HStack spacing={4} alignment="center" frame={{ maxWidth: "infinity" }}>
           <Text
-            font={isCompact ? 9.5 : 10}
+            font={isCompact ? 9.4 : 10}
             fontWeight="regular"
             monospacedDigit
             foregroundStyle="secondaryLabel"
@@ -561,7 +630,7 @@ function SmallWidgetLayout({
         <HStack
           key={`${item.plan.id}_sep`}
           spacing={0}
-          padding={{ horizontal: isCompact ? 8 : 9 }}
+          padding={{ horizontal: innerPadH }}
           frame={{ maxWidth: "infinity" }}
         >
           <Rectangle
@@ -576,14 +645,18 @@ function SmallWidgetLayout({
   return (
     <VStack
       alignment="leading"
-      spacing={isCompact ? 4.5 : 5.5}
+      spacing={sectionGap}
       padding={outerPad}
       frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "topLeading" }}
       widgetBackground={WIDGET_THEME.canvasBackground}
       widgetURL={widgetURL}
     >
       {/* Compact Header */}
-      <HStack spacing={4} alignment="center" frame={{ maxWidth: "infinity" }}>
+      <HStack
+        spacing={4}
+        alignment="center"
+        frame={{ maxWidth: "infinity", height: headerHeight }}
+      >
         <Image
           systemName="simcard.fill"
           font={isCompact ? 10.5 : 11.5}
@@ -591,7 +664,7 @@ function SmallWidgetLayout({
           foregroundStyle={WIDGET_THEME.headerSymbol}
         />
         <Text
-          font={isCompact ? 12 : 12.5}
+          font={isCompact ? 11.8 : 12.4}
           fontWeight="semibold"
           foregroundStyle={WIDGET_THEME.textPrimary}
           lineLimit={1}
@@ -600,22 +673,44 @@ function SmallWidgetLayout({
           eSIM
         </Text>
         <Spacer minLength={2} />
-        {totalPages > 1 && currentPage > 1 ? (
-          <Text font={9.5} monospacedDigit foregroundStyle="tertiaryLabel" lineLimit={1}>
-            {`${currentPage}/${totalPages}`}
+        {totalPages > 1 ? (
+          <Button intent={NavigateWidgetPageIntent(nextPayload)} buttonStyle="plain">
+            <HStack
+              spacing={2.5}
+              alignment="center"
+              padding={{ horizontal: 6, vertical: 2 }}
+              background={{ style: WIDGET_THEME.pillFill, shape: "capsule" }}
+            >
+              <Text
+                font={9.5}
+                fontWeight="semibold"
+                monospacedDigit
+                foregroundStyle="secondaryLabel"
+                lineLimit={1}
+              >
+                {`${currentPage}/${totalPages}`}
+              </Text>
+              <Image
+                systemName="chevron.down"
+                font={7.5}
+                fontWeight="bold"
+                foregroundStyle={WIDGET_THEME.headerSymbol}
+              />
+            </HStack>
+          </Button>
+        ) : (
+          <Text
+            font={10}
+            fontWeight="medium"
+            monospacedDigit
+            foregroundStyle="secondaryLabel"
+            padding={{ horizontal: 5.5, vertical: 1 }}
+            background={{ style: WIDGET_THEME.pillFill, shape: "capsule" }}
+            lineLimit={1}
+          >
+            {String(totalCount)}
           </Text>
-        ) : null}
-        <Text
-          font={10}
-          fontWeight="medium"
-          monospacedDigit
-          foregroundStyle="secondaryLabel"
-          padding={{ horizontal: 5.5, vertical: 1 }}
-          background={{ style: WIDGET_THEME.pillFill, shape: "capsule" }}
-          lineLimit={1}
-        >
-          {String(totalCount)}
-        </Text>
+        )}
       </HStack>
 
       {rows.length === 0 ? (
@@ -625,28 +720,30 @@ function SmallWidgetLayout({
           isTransparentSurface={isTransparentSurface}
         />
       ) : (
-        <VStack
-          alignment="leading"
-          spacing={0}
-          frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "topLeading" }}
-          padding={{ vertical: 2 }}
-          background={{ style: surface, shape: roundedShape(cardRadius) }}
-          clipShape={roundedShape(cardRadius)}
-          overlay={
-            <RoundedRectangle
-              cornerRadius={cardRadius}
-              style="continuous"
-              fill="clear"
-              stroke={{
-                shapeStyle: WIDGET_THEME.cardBorder,
-                strokeStyle: { lineWidth: 0.6 },
-              }}
-            />
-          }
-        >
-          {cardRows}
-          {rows.length < 2 ? <Spacer minLength={0} /> : null}
-        </VStack>
+        <>
+          <VStack
+            alignment="leading"
+            spacing={0}
+            frame={{ maxWidth: "infinity", alignment: "topLeading" }}
+            padding={{ vertical: cardPadV }}
+            background={{ style: surface, shape: roundedShape(cardRadius) }}
+            clipShape={roundedShape(cardRadius)}
+            overlay={
+              <RoundedRectangle
+                cornerRadius={cardRadius}
+                style="continuous"
+                fill="clear"
+                stroke={{
+                  shapeStyle: WIDGET_THEME.cardBorder,
+                  strokeStyle: { lineWidth: 0.6 },
+                }}
+              />
+            }
+          >
+            {cardRows}
+          </VStack>
+          <Spacer minLength={0} />
+        </>
       )}
     </VStack>
   )
@@ -654,15 +751,18 @@ function SmallWidgetLayout({
 
 /**
  * Large (4×4) Home Screen Widget.
- * Displays up to 8 SIM cards with additional expiration details, optional validity progress bars,
- * user-defined ordering, pagination, and a subtle refresh footer.
+ * Dynamically budgets 5–7 two-line SIM rows based on device height so rows never clip,
+ * with interactive ▲ / ▼ paging controls when total SIMs exceed one page.
  */
 function LargeWidgetLayout({
   rows,
   stats,
+  pageStartIndex,
   currentPage,
   totalPages,
-  size,
+  prevPayload,
+  nextPayload,
+  metrics,
   widgetURL,
   isTransparentSurface,
   showProgressBars,
@@ -670,29 +770,39 @@ function LargeWidgetLayout({
 }: {
   rows: readonly WidgetRowItem[]
   stats: PortfolioStats
+  pageStartIndex: number
   currentPage: number
   totalPages: number
-  size: WidgetDisplaySize
+  prevPayload: string
+  nextPayload: string
+  metrics: WidgetLayoutMetrics
   widgetURL: string
   isTransparentSurface: boolean
   showProgressBars: boolean
   now: Date
 }) {
-  const isCompactH = size.height < 335
-  const outerPadH = size.width < 310 ? 12 : 13.5
-  const outerPadV = isCompactH ? 9.5 : 11
-  const cardRadius = 11.5
-  const innerPadH = size.width < 310 ? 9.5 : 11
+  const {
+    isCompactH,
+    outerPadH,
+    outerPadV,
+    headerHeight,
+    footerHeight,
+    sectionGap,
+    cardRadius,
+    cardPadV,
+    innerPadH,
+    rowHeight,
+    width,
+  } = metrics
 
-  const innerRowWidth = Math.max(228, size.width - outerPadH * 2 - innerPadH * 2)
+  const innerRowWidth = Math.max(220, width - outerPadH * 2 - innerPadH * 2)
   const flagColWidth = 18
-  const carrierColWidth = Math.round(Math.min(112, Math.max(70, innerRowWidth * 0.315)))
-  const barWidth = Math.round(Math.min(76, Math.max(48, innerRowWidth * 0.20)))
-
-  const veryDense = rows.length >= 8 || (rows.length >= 7 && isCompactH)
-  const dense = rows.length >= 6 || isCompactH
-  const rowVerticalPad = veryDense ? 3.2 : dense ? 4.2 : 5.5
-  const fillEvenly = rows.length >= 7
+  const carrierColWidth = Math.round(
+    Math.min(110, Math.max(68, innerRowWidth * 0.305))
+  )
+  const barWidth = Math.round(Math.min(74, Math.max(46, innerRowWidth * 0.19)))
+  const showInlineSummary = !(totalPages > 1 && width < 325)
+  const tightRows = rowHeight < 44
 
   const surface = isTransparentSurface
     ? WIDGET_THEME.cardSurfaceTranslucent
@@ -704,24 +814,21 @@ function LargeWidgetLayout({
       item.status.kind === "not_set"
         ? "Tap to configure validity schedule"
         : item.status.detailLabel
-    tableChildren.push(
+
+    const rowBody = (
       <VStack
-        key={item.plan.id}
         alignment="leading"
-        spacing={veryDense ? 1 : 2}
-        padding={{
-          horizontal: innerPadH,
-          vertical: rowVerticalPad,
-        }}
+        spacing={tightRows ? 1.5 : 2.5}
+        padding={{ horizontal: innerPadH }}
         frame={{
           maxWidth: "infinity",
-          maxHeight: fillEvenly ? "infinity" : undefined,
+          height: rowHeight,
           alignment: "leading",
         }}
       >
         <HStack spacing={6} alignment="center" frame={{ maxWidth: "infinity" }}>
           <Text
-            font={veryDense ? 12 : 13}
+            font={tightRows ? 12 : 12.8}
             lineLimit={1}
             frame={{ width: flagColWidth, alignment: "leading" }}
           >
@@ -729,7 +836,7 @@ function LargeWidgetLayout({
           </Text>
 
           <Text
-            font={veryDense ? 11.5 : 12.5}
+            font={tightRows ? 11.5 : 12.2}
             fontWeight="semibold"
             foregroundStyle={WIDGET_THEME.textPrimary}
             lineLimit={1}
@@ -741,7 +848,7 @@ function LargeWidgetLayout({
           </Text>
 
           <Text
-            font={veryDense ? 10.5 : 11.5}
+            font={tightRows ? 10.5 : 11.2}
             fontWeight="regular"
             monospacedDigit
             foregroundStyle="secondaryLabel"
@@ -754,7 +861,7 @@ function LargeWidgetLayout({
           </Text>
 
           <Text
-            font={veryDense ? 11 : 11.5}
+            font={tightRows ? 10.8 : 11.4}
             fontWeight="medium"
             monospacedDigit
             foregroundStyle={statusColorForTier(item.status.tier)}
@@ -781,7 +888,7 @@ function LargeWidgetLayout({
             />
           ) : null}
           <Text
-            font={veryDense ? 9 : 9.8}
+            font={tightRows ? 9.2 : 9.8}
             foregroundStyle="tertiaryLabel"
             monospacedDigit
             lineLimit={1}
@@ -794,11 +901,23 @@ function LargeWidgetLayout({
               progress={item.status.remainingProgress}
               tier={item.status.tier}
               width={barWidth}
-              height={veryDense ? 2.5 : 3}
+              height={tightRows ? 2.5 : 3}
             />
           ) : null}
         </HStack>
       </VStack>
+    )
+
+    tableChildren.push(
+      item.deepLinkURL ? (
+        <Link key={item.plan.id} url={item.deepLinkURL} buttonStyle="plain">
+          {rowBody}
+        </Link>
+      ) : (
+        <VStack key={item.plan.id} spacing={0} frame={{ maxWidth: "infinity" }}>
+          {rowBody}
+        </VStack>
+      )
     )
 
     if (idx < rows.length - 1) {
@@ -818,10 +937,19 @@ function LargeWidgetLayout({
     }
   })
 
+  const rangeStart = rows.length > 0 ? pageStartIndex + 1 : 0
+  const rangeEnd = pageStartIndex + rows.length
+  const leftFooter =
+    totalPages > 1 && rows.length > 0
+      ? `Showing ${rangeStart}–${rangeEnd} of ${stats.total} · ${formatRefreshTime(now)}`
+      : `Updated ${formatRefreshTime(now)}`
+  const rightFooter =
+    totalPages > 1 ? "Tap ▲/▼ to flip pages" : "Projected cycles · Daily refresh"
+
   return (
     <VStack
       alignment="leading"
-      spacing={isCompactH ? 5 : 6}
+      spacing={sectionGap}
       padding={{
         top: outerPadV,
         bottom: outerPadV,
@@ -833,7 +961,11 @@ function LargeWidgetLayout({
       widgetURL={widgetURL}
     >
       {/* HEADER */}
-      <HStack spacing={5} alignment="center" frame={{ maxWidth: "infinity" }}>
+      <HStack
+        spacing={5}
+        alignment="center"
+        frame={{ maxWidth: "infinity", height: headerHeight }}
+      >
         <Image
           systemName="simcard.fill"
           font={12}
@@ -841,29 +973,30 @@ function LargeWidgetLayout({
           foregroundStyle={WIDGET_THEME.headerSymbol}
         />
         <Text
-          font={13}
+          font={12.8}
           fontWeight="semibold"
           foregroundStyle={WIDGET_THEME.textPrimary}
           lineLimit={1}
+          minScaleFactor={0.85}
           layoutPriority={1}
         >
           eSIM Manager
         </Text>
-        <StatusSummaryInline stats={stats} fontSize={10.5} />
-        <Spacer minLength={4} />
+        {showInlineSummary ? (
+          <StatusSummaryInline stats={stats} fontSize={10.5} />
+        ) : null}
+        <Spacer minLength={3} />
         {totalPages > 1 ? (
-          <Text
-            font={10}
-            fontWeight="regular"
-            monospacedDigit
-            foregroundStyle="tertiaryLabel"
-            lineLimit={1}
-          >
-            {`Page ${currentPage}/${totalPages}`}
-          </Text>
+          <WidgetHeaderPager
+            currentPage={currentPage}
+            totalPages={totalPages}
+            prevPayload={prevPayload}
+            nextPayload={nextPayload}
+            compact={isCompactH}
+          />
         ) : null}
         <Text
-          font={10.5}
+          font={10.2}
           fontWeight="medium"
           monospacedDigit
           foregroundStyle="secondaryLabel"
@@ -876,7 +1009,7 @@ function LargeWidgetLayout({
         </Text>
       </HStack>
 
-      {/* CONTENT: Up to 8 rows with expiration sub-detail & validity progress */}
+      {/* CONTENT: Height-bounded two-line SIM rows */}
       {rows.length === 0 ? (
         <EmptyInsetState
           compact={false}
@@ -884,42 +1017,44 @@ function LargeWidgetLayout({
           isTransparentSurface={isTransparentSurface}
         />
       ) : (
-        <VStack
-          alignment="leading"
-          spacing={0}
-          frame={{
-            maxWidth: "infinity",
-            maxHeight: fillEvenly ? "infinity" : undefined,
-            alignment: "topLeading",
-          }}
-          padding={{ vertical: veryDense ? 2 : 3 }}
-          background={{ style: surface, shape: roundedShape(cardRadius) }}
-          clipShape={roundedShape(cardRadius)}
-          overlay={
-            <RoundedRectangle
-              cornerRadius={cardRadius}
-              style="continuous"
-              fill="clear"
-              stroke={{
-                shapeStyle: WIDGET_THEME.cardBorder,
-                strokeStyle: { lineWidth: 0.6 },
-              }}
-            />
-          }
-        >
-          {tableChildren}
-        </VStack>
+        <>
+          <VStack
+            alignment="leading"
+            spacing={0}
+            frame={{ maxWidth: "infinity", alignment: "topLeading" }}
+            padding={{ vertical: cardPadV }}
+            background={{ style: surface, shape: roundedShape(cardRadius) }}
+            clipShape={roundedShape(cardRadius)}
+            overlay={
+              <RoundedRectangle
+                cornerRadius={cardRadius}
+                style="continuous"
+                fill="clear"
+                stroke={{
+                  shapeStyle: WIDGET_THEME.cardBorder,
+                  strokeStyle: { lineWidth: 0.6 },
+                }}
+              />
+            }
+          >
+            {tableChildren}
+          </VStack>
+          <Spacer minLength={0} />
+        </>
       )}
-      {rows.length > 0 && !fillEvenly ? <Spacer minLength={0} /> : null}
 
       {/* FOOTER */}
-      <HStack spacing={4} alignment="center" frame={{ maxWidth: "infinity" }}>
+      <HStack
+        spacing={4}
+        alignment="center"
+        frame={{ maxWidth: "infinity", height: footerHeight }}
+      >
         <Text font={9.5} foregroundStyle="tertiaryLabel" monospacedDigit lineLimit={1}>
-          {`Updated ${formatRefreshTime(now)}`}
+          {leftFooter}
         </Text>
         <Spacer minLength={4} />
         <Text font={9.5} foregroundStyle="tertiaryLabel" lineLimit={1}>
-          Projected cycle dates · Refreshes daily
+          {rightFooter}
         </Text>
       </HStack>
     </VStack>
@@ -978,34 +1113,8 @@ function AccessoryWidgetLayout({
 }
 
 export function ESimWidgetRootView(ctx: WidgetRenderContext) {
-  const kind = normalizeFamily(ctx.family)
-  const size = resolveSize(ctx.displaySize, kind)
+  const kind = normalizeWidgetFamily(ctx.family)
   const stats = computePortfolioStats(ctx.plans, ctx.now)
-
-  if (kind === "small") {
-    const urgentSorted = sortPlansByUrgency(ctx.plans, ctx.now)
-    const perPage = 2
-    const totalPages = Math.max(1, Math.ceil(urgentSorted.length / perPage))
-    const currentPage = parseWidgetPageParameter(ctx.parameter, totalPages)
-    const slice = urgentSorted.slice((currentPage - 1) * perPage, currentPage * perPage)
-    const rows: WidgetRowItem[] = slice.map(({ plan, status }) => ({
-      plan,
-      status,
-      maskedPhone: formatMaskedPhoneNumber(plan, "compact"),
-    }))
-
-    return (
-      <SmallWidgetLayout
-        rows={rows}
-        totalCount={stats.total}
-        currentPage={currentPage}
-        totalPages={totalPages}
-        size={size}
-        widgetURL={ctx.widgetURL}
-        isTransparentSurface={ctx.isTransparentSurface}
-      />
-    )
-  }
 
   if (kind === "accessory") {
     const urgentSorted = sortPlansByUrgency(ctx.plans, ctx.now)
@@ -1017,16 +1126,67 @@ export function ESimWidgetRootView(ctx: WidgetRenderContext) {
     return <AccessoryWidgetLayout rows={rows} widgetURL={ctx.widgetURL} />
   }
 
+  const metrics = computeWidgetLayoutMetrics(kind, ctx.displaySize)
+
+  if (kind === "small") {
+    const urgentSorted = sortPlansByUrgency(ctx.plans, ctx.now)
+    const totalPages = Math.max(1, Math.ceil(urgentSorted.length / metrics.perPage))
+    const pagination = resolveWidgetPagination(
+      ctx.parameter,
+      "small",
+      totalPages,
+      ctx.widgetPages
+    )
+    const startIdx = (pagination.currentPage - 1) * metrics.perPage
+    const slice = urgentSorted.slice(startIdx, startIdx + metrics.perPage)
+    const rows: WidgetRowItem[] = slice.map(({ plan, status }) => ({
+      plan,
+      status,
+      maskedPhone: formatMaskedPhoneNumber(plan, "compact"),
+    }))
+
+    return (
+      <SmallWidgetLayout
+        rows={rows}
+        totalCount={stats.total}
+        currentPage={pagination.currentPage}
+        totalPages={totalPages}
+        nextPayload={encodeWidgetPageIntentPayload(
+          pagination.slotKey,
+          pagination.nextPage
+        )}
+        metrics={metrics}
+        widgetURL={ctx.widgetURL}
+        isTransparentSurface={ctx.isTransparentSurface}
+      />
+    )
+  }
+
   const ordered = sortPlansByOrder(ctx.plans)
-  const perPage = kind === "large" ? 8 : 4
-  const totalPages = Math.max(1, Math.ceil(ordered.length / perPage))
-  const currentPage = parseWidgetPageParameter(ctx.parameter, totalPages)
-  const pageItems = ordered.slice((currentPage - 1) * perPage, currentPage * perPage)
+  const totalPages = Math.max(1, Math.ceil(ordered.length / metrics.perPage))
+  const pagination = resolveWidgetPagination(
+    ctx.parameter,
+    kind,
+    totalPages,
+    ctx.widgetPages
+  )
+  const pageStartIndex = (pagination.currentPage - 1) * metrics.perPage
+  const pageItems = ordered.slice(pageStartIndex, pageStartIndex + metrics.perPage)
+
+  const prevPayload = encodeWidgetPageIntentPayload(
+    pagination.slotKey,
+    pagination.prevPage
+  )
+  const nextPayload = encodeWidgetPageIntentPayload(
+    pagination.slotKey,
+    pagination.nextPage
+  )
 
   const rows: WidgetRowItem[] = pageItems.map((plan) => ({
     plan,
     status: calculatePlanStatus(plan, ctx.now),
     maskedPhone: formatMaskedPhoneNumber(plan, "verbose"),
+    deepLinkURL: ctx.buildPlanURL ? ctx.buildPlanURL(plan.id) : undefined,
   }))
 
   if (kind === "large") {
@@ -1034,9 +1194,12 @@ export function ESimWidgetRootView(ctx: WidgetRenderContext) {
       <LargeWidgetLayout
         rows={rows}
         stats={stats}
-        currentPage={currentPage}
+        pageStartIndex={pageStartIndex}
+        currentPage={pagination.currentPage}
         totalPages={totalPages}
-        size={size}
+        prevPayload={prevPayload}
+        nextPayload={nextPayload}
+        metrics={metrics}
         widgetURL={ctx.widgetURL}
         isTransparentSurface={ctx.isTransparentSurface}
         showProgressBars={ctx.showProgressBars}
@@ -1049,12 +1212,13 @@ export function ESimWidgetRootView(ctx: WidgetRenderContext) {
     <MediumWidgetLayout
       rows={rows}
       stats={stats}
-      currentPage={currentPage}
+      currentPage={pagination.currentPage}
       totalPages={totalPages}
-      size={size}
+      prevPayload={prevPayload}
+      nextPayload={nextPayload}
+      metrics={metrics}
       widgetURL={ctx.widgetURL}
       isTransparentSurface={ctx.isTransparentSurface}
-      now={ctx.now}
     />
   )
 }

@@ -3,12 +3,12 @@ import {
   HStack,
   Image,
   List,
-  NavigationStack,
   Picker,
   Section,
   Spacer,
   Text,
   VStack,
+  useEffect,
   useState,
 } from "scripting"
 import type { AppSettings, SimPlan } from "../models"
@@ -20,6 +20,7 @@ import {
 import { formatLocalDateKey } from "../utils"
 
 export interface ImportExportSheetProps {
+  sessionKey: string
   plans: readonly SimPlan[]
   settings: AppSettings
   onApplyImport: (nextPlans: SimPlan[], nextSettings?: AppSettings) => void
@@ -27,11 +28,13 @@ export interface ImportExportSheetProps {
 }
 
 export function ImportExportSheet({
+  sessionKey,
   plans,
   settings,
   onApplyImport,
   onClose,
 }: ImportExportSheetProps) {
+  const [activeSessionKey, setActiveSessionKey] = useState<string>(sessionKey)
   const [importMode, setImportMode] = useState<"merge" | "replace">("merge")
   const [statusMessage, setStatusMessage] = useState<string>("")
   const [errorMessage, setErrorMessage] = useState<string>("")
@@ -41,6 +44,24 @@ export function ImportExportSheet({
     warnings: string[]
   } | null>(null)
   const [showReplaceConfirm, setShowReplaceConfirm] = useState<boolean>(false)
+
+  function resetTransientState() {
+    setImportMode("merge")
+    setStatusMessage("")
+    setErrorMessage("")
+    setPendingReplacePayload(null)
+    setShowReplaceConfirm(false)
+  }
+
+  if (activeSessionKey !== sessionKey) {
+    setActiveSessionKey(sessionKey)
+    resetTransientState()
+  }
+
+  useEffect(() => {
+    setActiveSessionKey(sessionKey)
+    resetTransientState()
+  }, [sessionKey])
 
   function buildExportFilename(): string {
     const dateStamp = formatLocalDateKey(new Date())
@@ -187,14 +208,13 @@ export function ImportExportSheet({
   }
 
   return (
-    <NavigationStack>
-      <List
-        listStyle="insetGroup"
-        navigationTitle="Backup & Restore"
-        navigationBarTitleDisplayMode="inline"
-        toolbar={{
-          confirmationAction: <Button title="Done" fontWeight="semibold" action={onClose} />,
-        }}
+    <List
+      listStyle="insetGroup"
+      navigationTitle="Backup & Restore"
+      navigationBarTitleDisplayMode="inline"
+      toolbar={{
+        confirmationAction: <Button title="Done" fontWeight="semibold" action={onClose} />,
+      }}
         confirmationDialog={{
           title: "Replace Existing SIM Plans?",
           titleVisibility: "visible",
@@ -343,6 +363,5 @@ export function ImportExportSheet({
           </VStack>
         </Section>
       </List>
-    </NavigationStack>
   )
 }
